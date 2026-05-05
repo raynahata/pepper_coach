@@ -8,11 +8,12 @@ from datetime import datetime
 import time
 import sys
 import pickle
+import os
 from rospkg import RosPack
 
 rp = RosPack()
 
-USER_ID = '0'
+USER_ID = os.environ.get('PEPPER_COACH_PARTICIPANT_ID', '0')
 
 model_filename = 'Participant_{}_{}.pickle'.format(USER_ID, datetime.now().strftime("%Y-%m-%d--%H-%M-%S"))
 

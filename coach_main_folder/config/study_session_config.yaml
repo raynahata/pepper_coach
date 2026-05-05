@@ -1,0 +1,37 @@
+participant:
+  id: "0"
+  age: 26
+  resting_hr: 97
+  week_number: 1
+  # Optional override. If omitted, max_hr is calculated as 220 - age.
+  # max_hr: 194
+
+session:
+  # Robot style: 1 firm, 3 encouraging, 5 adaptive.
+  robot_style: 5
+  # Round 0 is intro; study rounds should be 1 or greater.
+  round_num: 1
+  set_length: 40
+  rest_time: 40
+  exercise_list:
+    - bicep_curls
+    - bicep_curls
+    - lateral_raises
+    - lateral_raises
+  # 1 low, 2 medium, 3 high.
+  verbal_cadence: 2
+  nonverbal_cadence: 2
+
+rosbag:
+  enabled: true
+  record_all: true
+  # Used only when record_all is false.
+  topics:
+    - /heart_rate
+    - /joint_angles
+    - /pepper_text_request
+    - /pepper_action_request
+    - /pepper_camera/image_raw
+  output_dir: bags
+  restart_on_exit: true
+  restart_delay_sec: 5

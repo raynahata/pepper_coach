@@ -9,6 +9,7 @@ import pickle
 import logging
 import syllables
 import subprocess
+import os
 import numpy as np
 import multiprocessing
 from scipy import signal
@@ -38,6 +39,11 @@ class ExerciseManager:
         self.slope = 0.31077594
         self.resting_hr = resting_hr
         self.max_hr = max_hr
+        self.last_valid_heart_rate = resting_hr
+        self.last_heart_rate_time = None
+        self.heart_rate_stale_after_sec = 10
+        self.warned_missing_heart_rate = False
+        self.warned_stale_heart_rate = False
         self.joint_comparison_idx = []
         self.exercise_params = self.load_params()
         self.experts = self.load_experts()
@@ -63,7 +69,9 @@ class ExerciseManager:
         self.update_robot_style(style)
         if style == 5: #adaptive
             self.adaptive = True
-            self.process = subprocess.Popen(['python3.9', '-u', rp.get_path('pepper_exercise_coach') + '/scripts/adaptive_controller.py'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            adaptive_env = os.environ.copy()
+            adaptive_env['PEPPER_COACH_PARTICIPANT_ID'] = str(user_id)
+            self.process = subprocess.Popen(['python3.9', '-u', rp.get_path('pepper_exercise_coach') + '/scripts/adaptive_controller.py'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=adaptive_env)
         else:
             self.adaptive = False
         self.init_pubs_subs()
@@ -107,8 +115,54 @@ class ExerciseManager:
         self.start_set_smile = self.exercise_params['start_set_smile'][self.robot_style]
         
     def heart_rate_callback(self, hr_message):
+        self.last_valid_heart_rate = hr_message.data
+        self.last_heart_rate_time = rospy.Time.now()
+        self.warned_missing_heart_rate = False
+        self.warned_stale_heart_rate = False
         if self.curr_set != '':
             self.set_data_dict[self.curr_set]['all_heart_rates'].append(hr_message.data)
+
+    def calculate_hrr(self, heart_rate):
+        denominator = float(self.max_hr - self.resting_hr)
+        if denominator <= 0:
+            self.logger.warning('Invalid HRR range: max_hr {} resting_hr {}'.format(self.max_hr, self.resting_hr))
+            return 0.0
+        return (heart_rate - self.resting_hr) / denominator
+
+    def get_current_heart_rate(self):
+        source = 'live'
+        if len(self.set_data_dict[self.curr_set]['all_heart_rates']) > 0:
+            heart_rate = self.set_data_dict[self.curr_set]['all_heart_rates'][-1]
+            self.last_valid_heart_rate = heart_rate
+        elif self.last_valid_heart_rate is not None:
+            heart_rate = self.last_valid_heart_rate
+            source = 'fallback'
+            if not self.warned_missing_heart_rate:
+                self.logger.warning('No heart-rate samples for {}; using fallback heart rate {}'.format(self.curr_set, heart_rate))
+                self.warned_missing_heart_rate = True
+        else:
+            heart_rate = self.resting_hr
+            source = 'resting_fallback'
+            if not self.warned_missing_heart_rate:
+                self.logger.warning('No heart-rate data available; using resting heart rate {}'.format(heart_rate))
+                self.warned_missing_heart_rate = True
+
+        if self.last_heart_rate_time is not None:
+            age = (rospy.Time.now() - self.last_heart_rate_time).to_sec()
+            if age > self.heart_rate_stale_after_sec:
+                source = 'stale_{}'.format(source)
+                if not self.warned_stale_heart_rate:
+                    self.logger.warning('Heart-rate data is stale by {:.1f}s; continuing with last heart rate {}'.format(age, heart_rate))
+                    self.warned_stale_heart_rate = True
+
+        return heart_rate, self.calculate_hrr(heart_rate), source
+
+    def get_current_hrr(self):
+        if self.curr_set != '' and len(self.set_data_dict[self.curr_set]['hrr']) > 0:
+            return self.set_data_dict[self.curr_set]['heart_rates'][-1], self.set_data_dict[self.curr_set]['hrr'][-1]
+        heart_rate, hrr, source = self.get_current_heart_rate()
+        self.logger.warning('Using {} heart-rate context for feedback: HR {}, HRR {}'.format(source, heart_rate, hrr))
+        return heart_rate, hrr
     
     def calc_dist_worker(self, ind, series1, series2, q):
         q.put((ind, fastdtw(series1, series2, dist=euclidean)))
@@ -346,8 +400,7 @@ class ExerciseManager:
 
             key1 = self.curr_exercise.replace('_', ' ')
             # key2 = 'low'
-            curr_hrr = self.set_data_dict[self.curr_set]['hrr'][-1]
-            curr_heart_rate = self.set_data_dict[self.curr_set]['heart_rates'][-1]
+            curr_heart_rate, curr_hrr = self.get_current_hrr()
             if curr_hrr < 0.2:
                 key2 = 'low'
             elif curr_hrr < 0.4:
@@ -368,7 +421,7 @@ class ExerciseManager:
             counts = []
             for option in m:
                 if option in self.set_data_dict[self.curr_set]['message_log']:
-                    counts.append(self.self.set_data_dict[self.curr_set]['message_log'].count(option))
+                    counts.append(self.set_data_dict[self.curr_set]['message_log'].count(option))
                 else:
                     counts.append(0)
             
@@ -436,7 +489,7 @@ class ExerciseManager:
             reward_i = 0
                
         #Let's get context i
-        curr_hrr = self.set_data_dict[self.curr_set]['hrr'][-1]
+        curr_heart_rate, curr_hrr = self.get_current_hrr()
         if curr_hrr < 0.2:
             context_i = 0
         elif curr_hrr < 0.4:
@@ -455,12 +508,16 @@ class ExerciseManager:
                 print('Broken Pipe Error')
 
             result = self.process.stdout.readline().strip()
-            
+
             #Save the previous action choice and update the robot style temporarily
             previous_action_choice = self.robot_style
             print("CASE 1: ROBOT STYLE", self.adaptive)
-            action_choice = int(result)
-            self.update_robot_style(action_choice)
+            try:
+                action_choice = int(result)
+                self.update_robot_style(action_choice)
+            except ValueError:
+                self.logger.warning('Adaptive controller returned invalid action "{}"; keeping robot style {}'.format(result, self.robot_style))
+                action_choice = self.robot_style
         else:
             print("CASE 2: ROBOT STYLE", self.adaptive)
             action_choice = self.robot_style
@@ -610,14 +667,12 @@ class ExerciseManager:
         next_joint_angles = list(angle_message.data)
         next_timestamp = rospy.Time.now().to_sec()
 
-        #Save heart rate and hrr
-        if(len(self.set_data_dict[self.curr_set]['all_heart_rates'])) > 0:
-            curr_heart_rate = self.set_data_dict[self.curr_set]['all_heart_rates'][-1]
-            #push back current heart rate
-            self.set_data_dict[self.curr_set]['heart_rates'].append(curr_heart_rate)
-            #calculate the hrr
-            hrr = (curr_heart_rate - self.resting_hr) / float(self.max_hr - self.resting_hr)
-            self.set_data_dict[self.curr_set]['hrr'].append(hrr)
+        #Save heart rate and hrr. If the sensor drops out, keep the session running
+        # with the last known/resting heart rate and log the fallback source.
+        curr_heart_rate, hrr, heart_rate_source = self.get_current_heart_rate()
+        self.set_data_dict[self.curr_set]['heart_rates'].append(curr_heart_rate)
+        self.set_data_dict[self.curr_set]['hrr'].append(hrr)
+        self.set_data_dict[self.curr_set]['heart_rate_sources'].append(heart_rate_source)
 
         #write data to file
         next_timestamp_joint_angles = next_joint_angles.copy()
@@ -746,6 +801,8 @@ class ExerciseManager:
         self.set_data_dict[self.curr_set]['heart_rates'] = []
         #add hrr to dictionary
         self.set_data_dict[self.curr_set]['hrr'] = []
+        #add heart-rate source labels to dictionary
+        self.set_data_dict[self.curr_set]['heart_rate_sources'] = []
         #add eval case log to dictionary
         self.set_data_dict[self.curr_set]['eval_case_log'] = []
         #add speed case log to dictionary
@@ -794,4 +851,3 @@ class ExerciseManager:
 #     controller.start_new_set(exercise_name='bicep_curls',set_num=1, tot_sets=1)
 
 #     rospy.spin()
-
